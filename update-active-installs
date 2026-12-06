@@ -1,0 +1,133 @@
+#!/usr/bin/env php
+<?php
+// Save the slug and active installs of every plugin with at least `MIN_INSTALLS` active installs to
+// `active-installs.tsv`, sorted by active installs, so a scan can be limited to the popular ones.
+
+chdir( dirname( __FILE__ ) );
+
+const MIN_INSTALLS = 100;
+const OUTPUT_PATH = 'active-installs.tsv';
+const PER_PAGE = 250;
+const MAX_ATTEMPTS = 5;
+const MAX_PAGES = 400;
+
+$api_url = 'https://api.wordpress.org/plugins/info/1.2/?' . http_build_query( array(
+	'action'  => 'query_plugins',
+	'request' => array(
+		'browse'   => 'popular',
+		'per_page' => PER_PAGE,
+		'fields'   => array(
+			'active_installs'   => 1,
+			'description'       => 0,
+			'short_description' => 0,
+			'sections'          => 0,
+			'icons'             => 0,
+			'banners'           => 0,
+			'ratings'           => 0,
+			'tags'              => 0,
+			'versions'          => 0,
+			'screenshots'       => 0,
+		),
+	),
+) );
+
+ini_set( 'user_agent', 'wporg-plugin-directory-slurper' );
+
+function fetch_page( $url, $page ) {
+	for ( $attempt = 1; $attempt <= MAX_ATTEMPTS; $attempt++ ) {
+		$body = @file_get_contents( $url . '&request%5Bpage%5D=' . $page );
+		$data = $body === false ? null : json_decode( $body, true );
+
+		if ( isset( $data['plugins'], $data['info']['pages'] ) && is_array( $data['plugins'] ) ) {
+			return $data;
+		}
+
+		fwrite( STDERR, "Failed to fetch page $page, attempt $attempt.\n" );
+		sleep( 5 * $attempt );
+	}
+
+	fail( "Giving up on page $page." );
+}
+
+function fail( $message ) {
+	fwrite( STDERR, $message . ' ' . OUTPUT_PATH . " wasn't changed.\n" );
+	exit( 1 );
+}
+
+// The `popular` sort isn't strictly ordered by active installs, so keep going until two whole pages
+// in a row are below the minimum, rather than stopping at the first plugin below it.
+$installs_by_slug = array();
+$skipped_slugs = 0;
+$pages_below_minimum = 0;
+for ( $page = 1; ; $page++ ) {
+	if ( $page > MAX_PAGES ) {
+		fail( 'Stopped after ' . MAX_PAGES . ' pages.' );
+	}
+
+	$response = fetch_page( $api_url, $page );
+	$plugins = $response['plugins'];
+	$page_max_installs = 0;
+
+	foreach ( $plugins as $plugin ) {
+		$slug = isset( $plugin['slug'] ) ? (string) $plugin['slug'] : '';
+		$installs = isset( $plugin['active_installs'] ) ? (int) $plugin['active_installs'] : 0;
+		$page_max_installs = max( $page_max_installs, $installs );
+
+		if ( $installs < MIN_INSTALLS ) {
+			continue;
+		}
+
+		// Agents turn each slug into a `plugins/<slug>/` path in shell commands, so only allow the
+		// characters that WordPress.org allows in a slug. Some older slugs have underscores.
+		if ( ! preg_match( '/^[a-z0-9][a-z0-9_-]*$/D', $slug ) ) {
+			fwrite( STDERR, 'Skipped slug with unexpected characters: ' . json_encode( $slug ) . "\n" );
+			$skipped_slugs++;
+			continue;
+		}
+
+		// Plugins can shift between pages while this runs, so the same slug can show up twice, and
+		// one that moves up across a page boundary can be missed.
+		$installs_by_slug[ $slug ] = max( $installs, isset( $installs_by_slug[ $slug ] ) ? $installs_by_slug[ $slug ] : 0 );
+	}
+
+	if ( $page % 10 === 0 ) {
+		fwrite( STDERR, sprintf( "Fetched %d pages, %d plugins so far.\n", $page, count( $installs_by_slug ) ) );
+	}
+
+	$pages_below_minimum = $page_max_installs < MIN_INSTALLS ? $pages_below_minimum + 1 : 0;
+
+	if ( count( $plugins ) < PER_PAGE && $page < (int) $response['info']['pages'] ) {
+		fail( "Page $page had only " . count( $plugins ) . ' plugins, but it isn\'t the last page.' );
+	}
+
+	if ( count( $plugins ) < PER_PAGE || $pages_below_minimum >= 2 ) {
+		break;
+	}
+}
+
+if ( ! $installs_by_slug ) {
+	fail( 'No plugins were found.' );
+}
+
+$slugs = array_keys( $installs_by_slug );
+usort( $slugs, function ( $a, $b ) use ( $installs_by_slug ) {
+	return $installs_by_slug[ $b ] <=> $installs_by_slug[ $a ] ?: strcmp( $a, $b );
+} );
+
+$lines = array();
+foreach ( $slugs as $slug ) {
+	$lines[] = $installs_by_slug[ $slug ] . "\t" . $slug;
+}
+
+// Write to a temporary file first, so a failed run leaves the old list in place.
+$temporary_path = OUTPUT_PATH . '.tmp';
+if ( file_put_contents( $temporary_path, implode( "\n", $lines ) . "\n" ) === false || ! rename( $temporary_path, OUTPUT_PATH ) ) {
+	fwrite( STDERR, 'Failed to write ' . OUTPUT_PATH . ".\n" );
+	exit( 1 );
+}
+
+echo sprintf( "Saved %d plugins with %d+ active installs to %s.\n", count( $lines ), MIN_INSTALLS, OUTPUT_PATH );
+
+if ( $skipped_slugs ) {
+	echo sprintf( "Skipped %d plugins whose slugs had unexpected characters.\n", $skipped_slugs );
+}

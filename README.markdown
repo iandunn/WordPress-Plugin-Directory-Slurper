@@ -73,6 +73,12 @@ Matches  Plugin                             Active installs
       4  appmaker-woocommerce-mobile-app-manager       200+
 ```
 
+To scan only the popular plugins, run `./update-active-installs`. It saves every
+plugin with 100 or more active installs to `active-installs.tsv`, one
+`<active installs><tab><slug>` per line, sorted by active installs. WordPress.org
+rounds active installs into buckets like `1000` and `2000`, so cut the list at a
+bucket edge. The plugins in one bucket aren't in any meaningful order.
+
 FAQ
 ----
 

@@ -7,3 +7,5 @@ scans/
 zips/
 !zips/README.md
 update.txt
+active-installs.tsv
+active-installs.tsv.tmp
